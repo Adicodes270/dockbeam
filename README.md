@@ -2,7 +2,9 @@
 
 **Docker containers and Cloudflare tunnels, one click from your Omarchy bar.**
 
-![DockBeam popover](preview.png)
+<p align="center"><img src="preview.png" alt="The DockBeam card: deploy a folder, two running containers, and one live Cloudflare tunnel" width="460"></p>
+
+<p align="center"><img src="screenshots/pill.png" alt="The DockBeam bar pill: 2 containers running, 1 tunnel live" height="34"></p>
 
 DockBeam is an [Omarchy](https://omarchy.org) shell plugin. A small pill in the bar shows how many containers are running and how many Cloudflare quick tunnels are live. Click it to deploy a local project folder into Docker, manage running containers, and share them on a public `https://*.trycloudflare.com` URL.
 
@@ -28,6 +30,12 @@ DockBeam is an [Omarchy](https://omarchy.org) shell plugin. A small pill in the 
 
 Status colors: green is running or live, amber is starting or building, red is stopped or failed.
 
+## Screenshots
+
+| Deploying | Empty |
+|-----------|-------|
+| <img src="screenshots/deploying.png" alt="DockBeam building a project, with live progress" width="380"> | <img src="screenshots/empty.png" alt="DockBeam with no containers or tunnels" width="380"> |
+
 ## Prerequisites
 
 | Tool | Used for | Arch package |
@@ -50,7 +58,7 @@ sudo systemctl enable --now docker.socket
 
 ### From the Omarchy plugin marketplace
 
-Open **Plugin Manager** (or `omarchy plugin add`) and pick **DockBeam**, or add it from its repository:
+Find **DockBeam** at [plugins.omarchy.org](https://plugins.omarchy.org) or in the Plugin Manager, or add it from its repository:
 
 ```bash
 omarchy plugin add https://github.com/Adicodes270/dockbeam.git --enable
@@ -65,6 +73,22 @@ From a clone of this repository (it must have at least one commit):
 omarchy plugin add file:///absolute/path/to/dockbeam --enable
 omarchy bar put dockbeam --section right
 ```
+
+### Updating
+
+```bash
+omarchy plugin update dockbeam
+```
+
+### Removal
+
+```bash
+omarchy plugin remove dockbeam
+```
+
+This disables DockBeam and deletes its folder, so the widget leaves the bar. Tunnels DockBeam started keep running until you stop them, so stop any you still have first, from the card or with `systemctl --user stop 'omarchy-cf-*'`. Containers are never touched. To clear DockBeam's state as well, run `rm -rf "$XDG_RUNTIME_DIR/dockbeam" /tmp/omarchy-docker-tunnels.json`.
+
+### Editing the installed copy
 
 For development, edit the installed copy in `~/.config/omarchy/plugins/dockbeam/`: saving any file reloads the plugin on the bar.
 

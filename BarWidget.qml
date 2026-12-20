@@ -212,6 +212,8 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
+    // Room on the right for the live dot while it shows.
+    horizontalMargin: (root.liveTunnelCount > 0 || root.deploying) ? 11 : 8.5
     text: "\u{F0868} " + Commons.I18n.formatNumber(root.runningCount)
       + (root.tunnels.length > 0 ? "  \u{F0163} " + Commons.I18n.formatNumber(root.liveTunnelCount) : "")
     active: root.deploy.stage === "error"
@@ -234,7 +236,7 @@ BarWidget {
     anchors.top: parent.top
     anchors.right: parent.right
     anchors.topMargin: Math.round(parent.height * 0.22)
-    anchors.rightMargin: Style.space(3)
+    anchors.rightMargin: Style.space(2)
   }
 
   // ---- popover ------------------------------------------------------------
