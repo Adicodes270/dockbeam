@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "dockbeam",
+  "name": "DockBeam",
+  "version": "1.0.0",
+  "author": "Aditya Kumar",
+  "license": "MIT",
+  "description": "Monitor running Docker containers and Cloudflare quick tunnels, and deploy a local folder to Docker and the web in one click.",
+  "preview": "preview.png",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "DockBeam",
+    "description": "Running containers and live Cloudflare tunnels at a glance. Click to deploy a folder, manage containers, and copy tunnel URLs.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
