@@ -14,9 +14,10 @@ DockBeam is an [Omarchy](https://omarchy.org) shell plugin. A small pill in the 
 - **Choose Folder** opens a native folder picker (`zenity`). Long paths are shortened from the left so you always see the project name.
 - **Build, Run & Host** runs the whole pipeline:
   1. If the folder has no `Dockerfile` or compose file, `docker init` opens in a terminal so you can answer its questions.
-  2. If there is still no `Dockerfile`, `opencode` is asked to write a production `Dockerfile` and `compose.yaml`.
-  3. `docker compose up -d --build`, then DockBeam waits for the containers to be running.
-  4. With **Auto-expose with Cloudflare Tunnel** on (the default), it starts a tunnel to the container's published port and copies the public URL to your clipboard.
+  2. If there is still no `Dockerfile`, the deploy **stops and asks**. The card explains that `opencode` would send the project's files to the AI provider configured in opencode. Nothing goes to the AI unless you press **Send to opencode**. If there is a `Dockerfile` but no compose file, DockBeam writes a minimal `compose.yaml` itself, without AI.
+  3. When opencode has written the files, the deploy **stops again for review**. The card lists every file opencode changed, and **Open Folder** lets you read them. Nothing is built until you press **Reviewed · Build & Run**. While opencode generates, its shell, web, and subagent tools are denied, so it can only read and write files.
+  4. `docker compose up -d --build`, then DockBeam waits for the containers to be running.
+  5. With **Auto-expose with Cloudflare Tunnel** on (the default), it starts a tunnel to the container's published port and copies the public URL to your clipboard.
 - Live progress in the card, and desktop notifications for each step, success (with the URL), or failure.
 
 ### Container Monitor
@@ -42,7 +43,7 @@ Status colors: green is running or live, amber is starting or building, red is s
 |------|----------|--------------|
 | `docker` with the compose plugin | building and running containers | `docker`, `docker-compose` |
 | `cloudflared` | quick tunnels | `cloudflared` |
-| `opencode` | generating a Dockerfile when `docker init` doesn't | `opencode` |
+| `opencode` (optional) | generating a Dockerfile when `docker init` doesn't, only after you allow it | `opencode` |
 | `zenity` | the folder picker | `zenity` |
 | `wl-clipboard` | copying URLs | `wl-clipboard` |
 | `python3` | the backend (`scripts/manager.py`) | `python` |
@@ -86,7 +87,7 @@ omarchy plugin update dockbeam
 omarchy plugin remove dockbeam
 ```
 
-This disables DockBeam and deletes its folder, so the widget leaves the bar. Tunnels DockBeam started keep running until you stop them, so stop any you still have first, from the card or with `systemctl --user stop 'omarchy-cf-*'`. Containers are never touched. To clear DockBeam's state as well, run `rm -rf "$XDG_RUNTIME_DIR/dockbeam" /tmp/omarchy-docker-tunnels.json`.
+This disables DockBeam and deletes its folder, so the widget leaves the bar. Tunnels DockBeam started keep running until you stop them, so stop any you still have first, from the card or with `systemctl --user stop 'omarchy-cf-*'`. Containers are never touched. To clear DockBeam's state as well, run `rm -rf "$XDG_RUNTIME_DIR/dockbeam" ~/.local/state/dockbeam`.
 
 ### Editing the installed copy
 
@@ -101,6 +102,7 @@ For development, edit the installed copy in `~/.config/omarchy/plugins/dockbeam/
 ```bash
 scripts/manager.py list                    # JSON: containers, tunnels, deploy state
 scripts/manager.py deploy ~/code/app --expose
+scripts/manager.py generate ~/code/app     # only after a deploy paused to ask for opencode
 scripts/manager.py expose app-web-1
 scripts/manager.py stop-tunnel app-web-1
 scripts/manager.py restart-container app-web-1
@@ -109,9 +111,9 @@ scripts/manager.py stop-container app-web-1
 
 ## How it works
 
-- `list` reads `docker ps --format '{{json .}}'`, reconciles the active `omarchy-cf-*` user units with `/tmp/omarchy-docker-tunnels.json`, and returns one JSON document for the card.
+- `list` reads `docker ps --format '{{json .}}'`, reconciles the active `omarchy-cf-*` user units with `tunnels.json` in DockBeam's state directory, and returns one JSON document for the card.
 - The bar polls every 15 s while the card is closed, every 3 s while it's open, and every 1.5 s while a deploy or action is in flight.
-- Tunnel output goes to `$XDG_RUNTIME_DIR/dockbeam/omarchy-cf-<container>.log`; deploy progress to `$XDG_RUNTIME_DIR/dockbeam/deploy.json` and `deploy.log`.
+- All state lives in `$XDG_RUNTIME_DIR/dockbeam`, or `~/.local/state/dockbeam` when there is no runtime directory. It is never in a shared `/tmp` path. The directory is checked to be a real directory you own, set to `0700`, and logs are opened without following symlinks. Tunnel output goes to `omarchy-cf-<container>.log` there, and deploy progress to `deploy.json` and `deploy.log`.
 - A deploy runs detached from the shell, so reloading the bar doesn't kill it.
 
 ## Troubleshooting

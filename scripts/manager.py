@@ -4,30 +4,51 @@
 Commands (every one prints a single JSON object on stdout):
 
   list                          containers, tunnels, and the current deploy state
-  deploy <path> [--expose]      generate Docker files if missing, compose up, optionally tunnel
+  deploy <path> [--expose]      docker init if files are missing, compose up, optionally tunnel
+  generate <path>               after a deploy paused for it: let opencode write the Docker
+                                files, then pause again so they can be reviewed before building
   stop-container <container>    docker stop, and stop its tunnel if one is running
   restart-container <container> docker restart
   expose <container>            start a trycloudflare.com tunnel to the container's host port
   stop-tunnel <container>       stop the tunnel and forget it
 
 Tunnels run as transient systemd user units named omarchy-cf-<container>, so
-they survive shell reloads. Their public URLs are recorded in
-/tmp/omarchy-docker-tunnels.json; everything else (logs, deploy progress)
-lives in $XDG_RUNTIME_DIR/dockbeam, which only this user can read.
+they survive shell reloads. All state (tunnel URLs, logs, deploy progress)
+lives in $XDG_RUNTIME_DIR/dockbeam, or ~/.local/state/dockbeam when there is
+no runtime directory: a 0700 directory this user owns, never a shared /tmp path.
+
+opencode is never run as part of a deploy. When docker init leaves no
+Dockerfile, the deploy stops and asks; only an explicit `generate` sends the
+project to the AI provider, and its output is never built until the user
+reviews it and starts the deploy again.
 """
 
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-TUNNELS_FILE = "/tmp/omarchy-docker-tunnels.json"
+
+
+def state_dir():
+    """$XDG_RUNTIME_DIR/dockbeam, else $XDG_STATE_HOME (~/.local/state)/dockbeam. Never /tmp."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime and os.path.isabs(runtime):
+        return os.path.join(runtime, "dockbeam")
+    base = os.environ.get("XDG_STATE_HOME", "")
+    if not (base and os.path.isabs(base)):
+        base = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "dockbeam")
+
+
 UNIT_PREFIX = "omarchy-cf-"
-RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "dockbeam")
+RUNTIME_DIR = state_dir()
+TUNNELS_FILE = os.path.join(RUNTIME_DIR, "tunnels.json")
 DEPLOY_STATE = os.path.join(RUNTIME_DIR, "deploy.json")
 DEPLOY_LOG = os.path.join(RUNTIME_DIR, "deploy.log")
 
@@ -36,6 +57,17 @@ CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]{1,80}\.trycloudflare\.com")
 COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 OPENCODE_PROMPT = "Create a production Dockerfile and compose.yaml for this project exposing its default web port"
+# opencode may only read and write files: no shell, web, or child agents while it generates.
+OPENCODE_POLICY = {"policies": [
+    {"action": "tool.use", "resource": "shell:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "webfetch:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "websearch:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "subagent:*", "effect": "deny"},
+]}
+NEEDS_AI = "needs-ai"
+ACTIVE_STAGES = ("preparing", "generating", "building", "starting", "exposing")
+PAUSED_STAGES = ("needs-ai", "review")  # waiting on the user; a new deploy may replace them
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"}
 
 TUNNEL_URL_TIMEOUT = 45
 CONTAINER_START_TIMEOUT = 90
@@ -60,13 +92,13 @@ def clip(value, limit=MAX_STR):
     return str(value if value is not None else "")[:limit]
 
 
-def run(cmd, timeout=30, cwd=None, log=None):
+def run(cmd, timeout=30, cwd=None, log=None, env=None):
     """Run argv, never through a shell. Returns (returncode, stdout, stderr)."""
     try:
         if log is not None:
-            p = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, text=True)
+            p = subprocess.run(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, text=True, env=env)
             return p.returncode, "", ""
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, text=True)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, text=True, env=env)
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
         return 127, "", "%s: command not found" % cmd[0]
@@ -101,7 +133,31 @@ def copy_to_clipboard(text):
 
 
 def ensure_runtime_dir():
-    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    """Create the state directory and make sure it is a real 0700 directory we own.
+
+    Raises OSError otherwise, so nothing is ever written through a planted
+    symlink or into someone else's directory."""
+    os.makedirs(os.path.dirname(RUNTIME_DIR), mode=0o700, exist_ok=True)
+    try:
+        os.mkdir(RUNTIME_DIR, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(RUNTIME_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError("unsafe state directory: " + RUNTIME_DIR)
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(RUNTIME_DIR, 0o700)
+
+
+def open_private(path, append=False):
+    """Open a file in the state directory for writing: never through a symlink, always 0600, always ours."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        raise OSError("refusing to write " + path)
+    return os.fdopen(fd, "a" if append else "w")
 
 
 def write_json_atomic(path, data, mode=0o600):
@@ -132,7 +188,7 @@ def parse_tunnel_url(text):
 
 
 def sanitize_tunnels(data):
-    """Keep only well-formed entries from the (world-writable /tmp) state file."""
+    """Keep only well-formed entries from the state file."""
     clean = {}
     if not isinstance(data, dict):
         return clean
@@ -152,7 +208,7 @@ def sanitize_tunnels(data):
 def load_tunnels():
     try:
         st = os.lstat(TUNNELS_FILE)
-        # Only trust a regular file we own; anyone can create files in /tmp.
+        # Only trust a regular file we own.
         if not os.path.isfile(TUNNELS_FILE) or os.path.islink(TUNNELS_FILE) or st.st_uid != os.getuid():
             return {}
         if st.st_size > 256 * 1024:
@@ -165,6 +221,7 @@ def load_tunnels():
 
 def save_tunnels(tunnels):
     try:
+        ensure_runtime_dir()
         if os.path.lexists(TUNNELS_FILE):
             st = os.lstat(TUNNELS_FILE)
             if st.st_uid != os.getuid():
@@ -307,10 +364,10 @@ def read_deploy_state():
     if not isinstance(data, dict):
         return {"stage": "idle"}
     stage = data.get("stage") if data.get("stage") in (
-        "idle", "preparing", "generating", "building", "starting", "exposing", "done", "error") else "idle"
+        ("idle", "done", "error") + ACTIVE_STAGES + PAUSED_STAGES) else "idle"
     pid = data.get("pid")
     # A deploy whose process vanished mid-run (killed, rebooted) is an error, not a spinner forever.
-    if stage not in ("idle", "done", "error") and isinstance(pid, int) and not os.path.exists("/proc/%d" % pid):
+    if stage in ACTIVE_STAGES and isinstance(pid, int) and not os.path.exists("/proc/%d" % pid):
         stage, data["message"] = "error", "Deploy process exited unexpectedly"
     return {
         "stage": stage,
@@ -319,14 +376,17 @@ def read_deploy_state():
         "container": clip(data.get("container", ""), 128),
         "url": data.get("url") if isinstance(data.get("url"), str) and TUNNEL_URL_RE.fullmatch(data.get("url")) else "",
         "updatedAt": data.get("updatedAt") if isinstance(data.get("updatedAt"), (int, float)) else 0,
+        "expose": data.get("expose") is True,
+        "files": [clip(f) for f in data.get("files", []) if isinstance(f, str)][:20]
+        if isinstance(data.get("files"), list) else [],
     }
 
 
 def set_deploy_state(stage, message, **extra):
-    ensure_runtime_dir()
     state = {"stage": stage, "message": message, "pid": os.getpid(), "updatedAt": int(time.time())}
     state.update(extra)
     try:
+        ensure_runtime_dir()
         write_json_atomic(DEPLOY_STATE, state)
     except OSError:
         pass
@@ -362,12 +422,15 @@ def start_tunnel(container):
     if container in tunnels and tunnels[container]["url"]:
         return tunnels[container]["url"], tunnels[container]["port"] or port, ""
 
-    ensure_runtime_dir()
     log = tunnel_log_path(container)
     unit = unit_for(container)
     if container not in tunnels:
         # Not running yet (a unit still starting up is waited on below instead).
-        open(log, "w").close()
+        try:
+            ensure_runtime_dir()
+            open_private(log).close()
+        except OSError as e:
+            return "", port, clip(str(e), 300)
         run(["systemctl", "--user", "reset-failed", unit], timeout=5)
         code, _, stderr = run([
             "systemd-run", "--user", "--unit=" + unit, "--collect", "--quiet",
@@ -479,8 +542,31 @@ def compose_containers(path):
     return rows
 
 
-def generate_docker_files(path, log):
-    """docker init in a terminal, then opencode, then a minimal compose.yaml."""
+def write_fallback_compose(path, log):
+    """A compose file that builds the Dockerfile and publishes what it EXPOSEs."""
+    exposed = []
+    try:
+        with open(os.path.join(path, "Dockerfile")) as f:
+            for line in f:
+                m = re.match(r"\s*EXPOSE\s+(.+)", line, re.I)
+                if m:
+                    exposed += [int(p) for p in re.findall(r"\b(\d{1,5})(?:/tcp)?\b", m.group(1)) if 0 < int(p) < 65536]
+    except OSError:
+        pass
+    lines = ["services:", "  app:", "    build: .", "    restart: unless-stopped"]
+    if exposed:
+        lines.append("    ports:")
+        lines += ['      - "%d"' % p for p in exposed[:4]]  # random free host port
+    with open(os.path.join(path, "compose.yaml"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    log.write("wrote fallback compose.yaml\n")
+
+
+def prepare_docker_files(path, log):
+    """Make sure path has a Dockerfile and a compose file without involving any AI.
+
+    Returns "" when ready to build, NEEDS_AI when only opencode could write the
+    Dockerfile (the caller must stop and ask), or an error message."""
     has_dockerfile = os.path.isfile(os.path.join(path, "Dockerfile"))
     if has_dockerfile and find_compose_file(path):
         return ""
@@ -492,39 +578,34 @@ def generate_docker_files(path, log):
     run(["foot", "--app-id=dockbeam-init", "--title=DockBeam · docker init", "-D", path, "docker", "init"],
         cwd=path, timeout=1800)
 
-    if not os.path.isfile(os.path.join(path, "Dockerfile")) or not find_compose_file(path):
-        if not shutil.which("opencode"):
-            if not os.path.isfile(os.path.join(path, "Dockerfile")):
-                return "No Dockerfile, and opencode is not installed to write one"
-        else:
-            set_deploy_state("generating", "Asking opencode to write a Dockerfile and compose.yaml", path=path)
-            notify("DockBeam: opencode", "Generating a Dockerfile and compose.yaml with opencode…")
-            log.write("$ opencode run %r\n" % OPENCODE_PROMPT)
-            log.flush()
-            run(["opencode", "run", OPENCODE_PROMPT], cwd=path, timeout=1800, log=log)
-
     if not os.path.isfile(os.path.join(path, "Dockerfile")):
-        return "No Dockerfile was generated"
-
+        if shutil.which("opencode"):
+            return NEEDS_AI
+        return "No Dockerfile, and docker init did not write one"
     if not find_compose_file(path):
-        # Last resort: a compose file that builds the Dockerfile and publishes what it EXPOSEs.
-        exposed = []
-        try:
-            with open(os.path.join(path, "Dockerfile")) as f:
-                for line in f:
-                    m = re.match(r"\s*EXPOSE\s+(.+)", line, re.I)
-                    if m:
-                        exposed += [int(p) for p in re.findall(r"\b(\d{1,5})(?:/tcp)?\b", m.group(1)) if 0 < int(p) < 65536]
-        except OSError:
-            pass
-        lines = ["services:", "  app:", "    build: .", "    restart: unless-stopped"]
-        if exposed:
-            lines.append("    ports:")
-            lines += ['      - "%d"' % p for p in exposed[:4]]  # random free host port
-        with open(os.path.join(path, "compose.yaml"), "w") as f:
-            f.write("\n".join(lines) + "\n")
-        log.write("wrote fallback compose.yaml\n")
+        write_fallback_compose(path, log)
     return ""
+
+
+def snapshot(path, limit=5000):
+    """{relative path: (mtime_ns, size)} for files under path, to see what opencode changed."""
+    seen = {}
+    for dirpath, dirnames, files in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in files:
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            seen[os.path.relpath(full, path)] = (st.st_mtime_ns, st.st_size)
+            if len(seen) >= limit:
+                return seen
+    return seen
+
+
+def changed_files(before, after):
+    return sorted(name for name, sig in after.items() if before.get(name) != sig)
 
 
 def cmd_deploy(args):
@@ -537,10 +618,14 @@ def cmd_deploy(args):
         fail("not a directory: " + path)
 
     current = read_deploy_state()
-    if current["stage"] not in ("idle", "done", "error"):
+    if current["stage"] in ACTIVE_STAGES:
         fail("a deploy is already running for " + current["path"])
 
-    ensure_runtime_dir()
+    try:
+        ensure_runtime_dir()
+        log = open_private(DEPLOY_LOG)
+    except OSError as e:
+        fail(clip(str(e), 300))
     project = os.path.basename(path) or "project"
     set_deploy_state("preparing", "Preparing " + project, path=path)
 
@@ -549,9 +634,16 @@ def cmd_deploy(args):
         notify("DockBeam deploy failed: " + project, message + "\nLog: " + DEPLOY_LOG, "critical")
         fail(message, log=DEPLOY_LOG)
 
-    with open(DEPLOY_LOG, "w") as log:
+    with log:
         log.write("DockBeam deploy %s at %s\n" % (path, time.ctime()))
-        error = generate_docker_files(path, log)
+        error = prepare_docker_files(path, log)
+        if error == NEEDS_AI:
+            message = ("No Dockerfile yet. opencode can write one, but that sends this project's "
+                       "files to the AI provider configured in opencode. Nothing is built until you review them.")
+            set_deploy_state(NEEDS_AI, message, path=path, expose=expose)
+            notify("DockBeam: %s needs a Dockerfile" % project, "Open DockBeam to choose whether opencode may write one.")
+            out({"ok": True, "paused": NEEDS_AI, "path": path})
+            return
         if error:
             die(error)
 
@@ -606,9 +698,48 @@ def cmd_deploy(args):
     out({"ok": True, "container": container, "port": port, "url": url, "copied": copied})
 
 
+def cmd_generate(args):
+    """Run opencode for a deploy that paused at needs-ai, then pause again for review."""
+    path = os.path.realpath(os.path.expanduser(args[0])) if args else ""
+    current = read_deploy_state()
+    if current["stage"] != NEEDS_AI or not path or current["path"] != path:
+        fail("generate only runs for a deploy that is waiting for permission to use opencode")
+    if not shutil.which("opencode"):
+        fail("opencode is not installed")
+    expose = current["expose"]
+    project = os.path.basename(path) or "project"
+    try:
+        log = open_private(DEPLOY_LOG, append=True)
+    except OSError as e:
+        fail(clip(str(e), 300))
+
+    with log:
+        set_deploy_state("generating", "opencode is writing a Dockerfile and compose.yaml", path=path, expose=expose)
+        notify("DockBeam: opencode", "Generating a Dockerfile and compose.yaml for " + project + "…")
+        log.write("$ opencode run %r  (shell, web and subagent tools denied)\n" % OPENCODE_PROMPT)
+        log.flush()
+        env = dict(os.environ, OPENCODE_CONFIG_CONTENT=json.dumps(OPENCODE_POLICY))
+        before = snapshot(path)
+        run(["opencode", "run", OPENCODE_PROMPT], cwd=path, timeout=1800, log=log, env=env)
+        files = changed_files(before, snapshot(path))
+        log.write("changed: %s\n" % (", ".join(files) or "nothing"))
+
+    if not os.path.isfile(os.path.join(path, "Dockerfile")):
+        message = "opencode did not write a Dockerfile"
+        set_deploy_state("error", message, path=path)
+        notify("DockBeam deploy failed: " + project, message + "\nLog: " + DEPLOY_LOG, "critical")
+        fail(message, log=DEPLOY_LOG)
+
+    message = ("opencode changed %d file%s. Review them before building: the Dockerfile and compose "
+               "file run on this machine." % (len(files), "" if len(files) == 1 else "s"))
+    set_deploy_state("review", message, path=path, expose=expose, files=files[:20])
+    notify("DockBeam: review %s" % project, "opencode wrote the Docker files. Review them, then Build & Run from DockBeam.")
+    out({"ok": True, "paused": "review", "path": path, "files": files[:20]})
+
+
 def cmd_clear_deploy(_args):
     current = read_deploy_state()
-    if current["stage"] in ("done", "error"):
+    if current["stage"] in ("done", "error") + PAUSED_STAGES:
         set_deploy_state("idle", "")
     out({"ok": True})
 
@@ -616,6 +747,7 @@ def cmd_clear_deploy(_args):
 COMMANDS = {
     "list": cmd_list,
     "deploy": cmd_deploy,
+    "generate": cmd_generate,
     "stop-container": cmd_stop_container,
     "restart-container": cmd_restart_container,
     "expose": cmd_expose,

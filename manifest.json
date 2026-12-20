@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dockbeam",
   "name": "DockBeam",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Aditya Kumar",
   "license": "MIT",
   "description": "Monitor running Docker containers and Cloudflare quick tunnels, and deploy a local folder to Docker and the web in one click.",
