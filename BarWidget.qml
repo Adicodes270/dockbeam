@@ -179,35 +179,6 @@ BarWidget {
     onTriggered: root.launchingDeploy = false
   }
 
-  // A deploy paused at "needs-ai": the user agreed to send the project to opencode.
-  function generateFiles() {
-    var path = String(root.deploy.path || "")
-    if (root.deploy.stage !== "needs-ai" || path === "") return
-    root.launchingDeploy = true
-    launchTimeout.restart()
-    Quickshell.execDetached([root.python, root.managerPath, "generate", path])
-    root.refresh()
-  }
-
-  // A deploy paused at "review": the user has looked at the generated files and wants to build.
-  function buildReviewed() {
-    var path = String(root.deploy.path || "")
-    if (root.deploy.stage !== "review" || path === "") return
-    root.launchingDeploy = true
-    launchTimeout.restart()
-    var argv = [root.python, root.managerPath, "deploy", path]
-    if (root.deploy.expose === true) argv.push("--expose")
-    Quickshell.execDetached(argv)
-    root.refresh()
-  }
-
-  function openDeployFolder() {
-    var path = String(root.deploy.path || "")
-    if (path.charAt(0) !== "/" || path.indexOf("\n") >= 0) return
-    root.popupOpen = false
-    Quickshell.execDetached(["xdg-open", path])
-  }
-
   function clearDeploy() {
     Quickshell.execDetached([root.python, root.managerPath, "clear-deploy"])
     root.deploy = { stage: "idle" }
@@ -470,7 +441,6 @@ BarWidget {
           Rectangle {
             id: deployStatus
             readonly property string stage: root.deploy.stage || "idle"
-            readonly property bool paused: stage === "needs-ai" || stage === "review"
             readonly property color toneColor: stage === "error" ? Commons.Color.urgent
               : stage === "done" ? "#4fbf72" : Commons.Color.warning
             visible: stage !== "idle" && String(root.deploy.message || "") !== ""
@@ -509,51 +479,10 @@ BarWidget {
                 }
               }
 
-              // Files opencode changed, listed so they can be checked before anything runs.
-              Text {
-                textFormat: Text.PlainText
-                visible: deployStatus.stage === "review" && (root.deploy.files || []).length > 0
-                width: parent.width
-                text: (root.deploy.files || []).join("\n")
-                wrapMode: Text.WrapAnywhere
-                maximumLineCount: 8
-                elide: Text.ElideRight
-                color: root.muted
-                font.family: root.monoFont
-                font.pixelSize: Style.font.bodySmall
-              }
-
               Flow {
                 visible: !root.deploying
                 width: parent.width
                 spacing: Style.space(6)
-
-                ActionChip {
-                  visible: deployStatus.stage === "needs-ai"
-                  tone: "primary"
-                  icon: "\u{F0674}"
-                  label: strings.t("deploy.allowAi")
-                  foreground: root.fg
-                  fontFamily: root.uiFont
-                  onClicked: root.generateFiles()
-                }
-                ActionChip {
-                  visible: deployStatus.stage === "review"
-                  icon: "\u{F0770}"
-                  label: strings.t("deploy.openFolder")
-                  foreground: root.fg
-                  fontFamily: root.uiFont
-                  onClicked: root.openDeployFolder()
-                }
-                ActionChip {
-                  visible: deployStatus.stage === "review"
-                  tone: "primary"
-                  icon: "\u{F040A}"
-                  label: root.deploy.expose === true ? strings.t("deploy.buildReviewedHost") : strings.t("deploy.buildReviewed")
-                  foreground: root.fg
-                  fontFamily: root.uiFont
-                  onClicked: root.buildReviewed()
-                }
 
                 ActionChip {
                   visible: String(root.deploy.url || "") !== ""
@@ -565,7 +494,7 @@ BarWidget {
                 }
                 ActionChip {
                   icon: "\u{F0156}"
-                  label: deployStatus.paused ? strings.t("deploy.cancel") : strings.t("deploy.dismiss")
+                  label: strings.t("deploy.dismiss")
                   foreground: root.fg
                   fontFamily: root.uiFont
                   onClicked: root.clearDeploy()

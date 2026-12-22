@@ -148,8 +148,8 @@ class StateDir(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(manager.DEPLOY_LOG).st_mode), 0o600)
 
 
-class AiConsent(unittest.TestCase):
-    """Review finding: opencode only runs after explicit consent, and its output is reviewed before building."""
+class DeployWithoutDockerfile(unittest.TestCase):
+    """Review finding: DockBeam has no AI step. Without a Dockerfile a deploy fails, it never generates one."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -166,9 +166,6 @@ class AiConsent(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             self.calls.append((cmd, kwargs))
-            if cmd[0] == "opencode":
-                with open(os.path.join(self.project, "Dockerfile"), "w") as f:
-                    f.write("FROM scratch\n")
             return 0, "", ""
         manager.run = fake_run
         manager.notify = lambda *a, **k: None
@@ -191,37 +188,25 @@ class AiConsent(unittest.TestCase):
     def ran(self, name):
         return [c for c, _ in self.calls if c[0] == name]
 
-    def test_deploy_pauses_instead_of_running_opencode(self):
+    def test_deploy_fails_after_docker_init(self):
         result = self.command("deploy", self.project, "--expose")
-        self.assertEqual(result.get("paused"), "needs-ai")
-        self.assertEqual(self.ran("opencode"), [])
-        self.assertEqual(self.ran("docker")[1:], [])  # no build
-        state = manager.read_deploy_state()
-        self.assertEqual(state["stage"], "needs-ai")
-        self.assertTrue(state["expose"])
-        self.assertIn("AI provider", state["message"])
-
-    def test_generate_needs_a_paused_deploy(self):
-        result = self.command("generate", self.project)
         self.assertFalse(result["ok"])
-        self.assertEqual(self.ran("opencode"), [])
+        self.assertIn("No Dockerfile", result["error"])
+        self.assertEqual([c[0] for c, _ in self.calls], ["foot"])  # docker init only: no build, no AI
+        self.assertEqual(manager.read_deploy_state()["stage"], "error")
+        self.assertEqual(os.listdir(self.project), [])
 
-    def test_generate_then_review_without_building(self):
-        self.command("deploy", self.project)
-        result = self.command("generate", self.project)
-        self.assertEqual(result.get("paused"), "review")
-        self.assertIn("Dockerfile", result["files"])
-        self.assertEqual(len(self.ran("opencode")), 1)
-        self.assertFalse(any(c[:2] == ["docker", "compose"] for c in self.ran("docker")))
-        env = [k for c, k in self.calls if c[0] == "opencode"][0]["env"]
-        policy = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-        denied = {p["resource"] for p in policy["policies"] if p["effect"] == "deny"}
-        self.assertIn("shell:*", denied)
-        self.assertIn("webfetch:*", denied)
-        self.assertEqual(manager.read_deploy_state()["stage"], "review")
+    def test_state_paused_by_1_0_1_reads_as_idle(self):
+        manager.ensure_runtime_dir()
+        for stage in ("needs-ai", "review"):
+            manager.write_json_atomic(manager.DEPLOY_STATE, {"stage": stage, "path": self.project})
+            self.assertEqual(manager.read_deploy_state()["stage"], "idle")
 
-    def test_changed_files(self):
-        self.assertEqual(manager.changed_files({"a": (1, 1), "b": (1, 1)}, {"a": (1, 1), "b": (2, 1), "c": (1, 1)}), ["b", "c"])
+    def test_no_ai_tool_in_shipped_code(self):
+        self.assertNotIn("generate", manager.COMMANDS)
+        for name in ("scripts/manager.py", "BarWidget.qml", "i18n/en.json", "manifest.json", "README.md"):
+            with open(os.path.join(ROOT, name)) as f:
+                self.assertNotIn("opencode", f.read().lower(), name)
 
 
 if __name__ == "__main__":
