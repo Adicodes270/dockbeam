@@ -2,7 +2,9 @@
 
 **Docker containers and Cloudflare tunnels, one click from your Omarchy bar.**
 
-<p align="center"><img src="preview.png" alt="The DockBeam card: deploy a folder, two running containers, and one live Cloudflare tunnel" width="460"></p>
+<p align="center"><img src="preview.png" alt="DockBeam: the bar pill, and the card with a folder to deploy, two running containers, and one live Cloudflare tunnel"></p>
+
+<p align="center"><em>The preview uses sample data and follows your Omarchy theme.</em></p>
 
 <p align="center"><img src="screenshots/pill.png" alt="The DockBeam bar pill: 2 containers running, 1 tunnel live" height="34"></p>
 
